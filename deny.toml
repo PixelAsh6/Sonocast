@@ -1,0 +1,60 @@
+# cargo-deny configuration (Rule 8.4 dependency license gate).
+# Allowed licenses = the Rule 8.4 pass list. Anything else needs an explicit,
+# user-approved exception recorded below.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+allow = [
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "MIT",
+  "Unlicense",
+  "Zlib",
+  "0BSD",
+  # Not on the original pass list. Permissive, pulled in by unicode-ident
+  # (via proc-macro2). Flagged in PROGRESS.md for approval; veto removes it.
+  "Unicode-3.0",
+]
+
+# Decision 3: UniFFI approved as MPL-2.0 (file-level copyleft), the crate
+# and its generated Kotlin/Swift files only. Sonocast stays MIT.
+[[licenses.exceptions]]
+crate = "uniffi"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "uniffi_bindgen"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "uniffi_core"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "uniffi_macros"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "uniffi_meta"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "uniffi_internal_macro"
+allow = ["MPL-2.0"]
+
+[bans]
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

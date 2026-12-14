@@ -1,0 +1,11 @@
+[package]
+name = "sonocast-uniffi"
+description = "UniFFI facade for the Sonocast core (Kotlin and Swift bindings)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+
+[dependencies]

@@ -1,0 +1,9 @@
+[package]
+name = "sonocast"
+description = "Sonocast core: playback control, device handoff, synchronized group listening"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

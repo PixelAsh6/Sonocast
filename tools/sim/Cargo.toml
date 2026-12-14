@@ -1,0 +1,13 @@
+[package]
+name = "sonocast-sim"
+description = "Sonocast multi-node simulator (headless CLI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "sonocast-sim"
+path = "src/main.rs"
+
+[dependencies]

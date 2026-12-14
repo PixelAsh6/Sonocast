@@ -1,0 +1,8 @@
+# Secrets gate (Rule 8.3). Local use: `pre-commit install`.
+# CI runs the equivalent scan in .github/workflows/ci.yml (gitleaks-action),
+# plus .githooks/pre-commit via core.hooksPath.
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks

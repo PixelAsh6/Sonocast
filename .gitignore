@@ -1,0 +1,32 @@
+# Rust build
+/target/
+**/*.rs.bk
+
+# Node / wrangler tooling (relay dev)
+node_modules/
+.wrangler/
+*.tsbuildinfo
+
+# Generated bindings output (built in CI, published as release artifacts)
+/bindings/kotlin/src/
+/bindings/swift/Sources/
+/bindings/swift/sonocastFFI.h
+/bindings/swift/module.modulemap
+*.xcframework/
+*.xcframework.zip
+
+# Agent/config dirs (never committed; also in ~/.gitignore_global)
+.claude/
+.ai/
+.opencode/
+.agents/
+
+# Env and secrets
+.env
+.env.*
+!.env.example
+
+# Internal docs and notes: README(s) only (repo file whitelist)
+*.md
+!README.md
+!*/README.md
