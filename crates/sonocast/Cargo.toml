@@ -7,3 +7,14 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+base64 = "0.22"
+getrandom = "0.3"
+hkdf = "0.12"
+qrcode = { version = "0.15", default-features = false, features = ["std", "svg"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+snow = "0.10"
+thiserror = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
