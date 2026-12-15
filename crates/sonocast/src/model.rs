@@ -210,6 +210,16 @@ pub enum Op {
     Anchor {
         anchor: Anchor,
     },
+    /// Moderation: admit a device into the session (pairing flow records it).
+    AddMember {
+        id: DeviceId,
+        name: String,
+        permission: Permission,
+    },
+    /// Moderation: remove a device (leave, kick, forget).
+    RemoveMember {
+        id: DeviceId,
+    },
     /// A device reports it cannot play the current item (decision 11).
     Availability {
         item_id: Uuid,
@@ -244,6 +254,18 @@ pub enum Msg {
     ClockPong {
         t0: u64,
         t1: u64,
+    },
+    /// A Playing device reports its position so the authority can anchor.
+    PosReport {
+        item_id: Uuid,
+        pos_ms: u64,
+        playing: bool,
+        rate: f32,
+    },
+    /// The authority refused a pending op.
+    Rejected {
+        origin_seq: u64,
+        reason: String,
     },
     Bye {
         reason: String,

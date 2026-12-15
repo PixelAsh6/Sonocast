@@ -67,6 +67,10 @@ pub enum PortError {
 /// SimpMusic maps to `MediaPlayerInterface`).
 pub trait PlayerPort: Send + Sync {
     fn capabilities(&self) -> Capabilities;
+    /// Current playback rate (1.0 = normal). Used by the anchor ticker.
+    fn rate(&self) -> f32 {
+        1.0
+    }
     /// Resolve the track with the device's own provider session and start
     /// buffering (decision 4). `start_ms` is where playback should begin.
     fn load(&self, item: &QueueItem, start_ms: u64) -> Result<(), PortError>;

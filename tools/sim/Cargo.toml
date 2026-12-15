@@ -11,3 +11,7 @@ name = "sonocast-sim"
 path = "src/main.rs"
 
 [dependencies]
+clap = { workspace = true }
+sonocast = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }

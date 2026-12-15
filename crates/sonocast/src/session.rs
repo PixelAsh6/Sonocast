@@ -63,7 +63,9 @@ fn class_of(op: &Op) -> Class {
         | Op::SetPermission { .. }
         | Op::Handoff { .. }
         | Op::SetDeviceVolume { .. }
-        | Op::VolumeStep { .. } => Class::Moderation,
+        | Op::VolumeStep { .. }
+        | Op::AddMember { .. }
+        | Op::RemoveMember { .. } => Class::Moderation,
         Op::SetAuthority { .. } | Op::Anchor { .. } | Op::End => Class::Authority,
         Op::Availability { .. } => Class::SelfReport,
     }
@@ -172,7 +174,7 @@ impl SessionState {
             || match self.members.get(&env.origin).map(|m| m.permission) {
                 Some(Permission::FullControl) => matches!(
                     class,
-                    Class::Transport | Class::QueueEdit | Class::Moderation
+                    Class::Transport | Class::QueueEdit | Class::Moderation | Class::SelfReport
                 ),
                 Some(Permission::QueueOnly) => {
                     matches!(class, Class::QueueEdit | Class::SelfReport)
@@ -360,6 +362,28 @@ impl SessionState {
                     entry.insert(*item_id);
                 }
             }
+            Op::AddMember {
+                id,
+                name,
+                permission,
+            } => {
+                let role = if self.members.is_empty() {
+                    Role::Playing
+                } else {
+                    Role::Controller
+                };
+                self.members.insert(
+                    *id,
+                    Member {
+                        name: name.clone(),
+                        role,
+                        permission: *permission,
+                    },
+                );
+            }
+            Op::RemoveMember { id } => {
+                self.remove_member(*id);
+            }
             Op::End => {
                 self.ended = true;
                 self.timeline = None;
@@ -422,6 +446,8 @@ fn class_name(op: &Op) -> &'static str {
         Op::SetDeviceVolume { .. } => "set device volume",
         Op::VolumeStep { .. } => "volume step",
         Op::Anchor { .. } => "anchor",
+        Op::AddMember { .. } => "add member",
+        Op::RemoveMember { .. } => "remove member",
         Op::Availability { .. } => "availability",
         Op::End => "end",
     }
