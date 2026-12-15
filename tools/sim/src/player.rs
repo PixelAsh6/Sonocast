@@ -43,6 +43,7 @@ struct VState {
     fails_for: BTreeSet<String>,
     /// (video id, start_ms, ready_mono_ms) while "downloading".
     loading: Option<(String, u64, u64)>,
+    seeks: u64,
 }
 
 /// A scripted player backed by virtual time.
@@ -65,6 +66,7 @@ impl VirtualPlayer {
                 load_delay_ms,
                 fails_for: BTreeSet::new(),
                 loading: None,
+                seeks: 0,
             })),
         }
     }
@@ -76,6 +78,11 @@ impl VirtualPlayer {
 
     pub fn volume_value(&self) -> f32 {
         self.s.lock().unwrap().volume
+    }
+
+    /// Real seeks performed (metrics for the drift scenarios).
+    pub fn seek_count(&self) -> u64 {
+        self.s.lock().unwrap().seeks
     }
 }
 
@@ -127,6 +134,7 @@ impl PlayerPort for VirtualPlayer {
         }
         s.pos_ms = pos_ms;
         s.at_mono = s.clock.now_ms();
+        s.seeks += 1;
         Ok(())
     }
 

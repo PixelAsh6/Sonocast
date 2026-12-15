@@ -14,14 +14,18 @@ pub struct Mesh {
     links: Arc<Mutex<BTreeMap<DeviceId, mpsc::Sender<Inbound>>>>,
     partitions: Arc<Mutex<BTreeSet<(DeviceId, DeviceId)>>>,
     delay_ms: u64,
+    jitter_ms: u64,
 }
 
 impl Mesh {
-    pub fn new(delay_ms: u64) -> Self {
+    /// `delay_ms` base one-way delay plus up to `jitter_ms` extra per
+    /// message (asymmetric, modeled as added delay).
+    pub fn new(delay_ms: u64, jitter_ms: u64) -> Self {
         Mesh {
             links: Arc::new(Mutex::new(BTreeMap::new())),
             partitions: Arc::new(Mutex::new(BTreeSet::new())),
             delay_ms,
+            jitter_ms,
         }
     }
 
@@ -33,6 +37,9 @@ impl Mesh {
         let partitions = self.partitions.clone();
         let mut rx = handle.take_outbound();
         let delay = self.delay_ms;
+        let jitter = self.jitter_ms;
+        let mut rng =
+            0x9E3779B97F4A7C15u64 ^ (u64::from(id.0[0]) << 24) ^ (u64::from(id.0[1]) << 16);
         tokio::spawn(async move {
             while let Some(Outbound { to, msg }) = rx.recv().await {
                 let blocked = partitions
@@ -46,12 +53,22 @@ impl Mesh {
                     continue;
                 };
                 let from = id;
+                let extra = if jitter > 0 {
+                    // xorshift64*; delay grows by a bounded random amount.
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    (rng >> 33) % (jitter + 1)
+                } else {
+                    0
+                };
                 let deliver = async move {
                     let _ = dst.send(Inbound::Msg { from, msg }).await;
                 };
-                if delay > 0 {
+                let wait = Duration::from_millis(delay + extra);
+                if wait > Duration::ZERO {
                     tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        tokio::time::sleep(wait).await;
                         deliver.await;
                     });
                 } else {

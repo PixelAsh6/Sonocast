@@ -15,7 +15,7 @@ use crate::player::{SimClock, VirtualPlayer};
 
 pub struct Report {
     pub name: String,
-    pub checks: Vec<(&'static str, bool)>,
+    pub checks: Vec<(String, bool)>,
 }
 
 impl Report {
@@ -26,8 +26,8 @@ impl Report {
         }
     }
 
-    fn check(&mut self, name: &'static str, ok: bool) {
-        self.checks.push((name, ok));
+    fn check(&mut self, name: impl Into<String>, ok: bool) {
+        self.checks.push((name.into(), ok));
     }
 
     pub fn ok(&self) -> bool {
@@ -45,6 +45,10 @@ pub async fn run(name: &str) -> Vec<Report> {
             "partition-rejoin",
             "host-leave",
             "queue-conflict",
+            "jam-4-lan",
+            "jam-remote",
+            "flaky-links",
+            "host-migration",
         ] {
             if let Some(r) = run_one(s).await {
                 all.push(r);
@@ -70,6 +74,30 @@ async fn run_one(name: &str) -> Option<Report> {
         "partition-rejoin" => Some(partition_rejoin().await),
         "host-leave" => Some(host_leave().await),
         "queue-conflict" => Some(queue_conflict().await),
+        "jam-4-lan" => Some(
+            jam(
+                "jam-4-lan",
+                4,
+                Mesh::new(0, 3),
+                NodeConfig::default(),
+                8,
+                20,
+            )
+            .await,
+        ),
+        "jam-remote" => Some(
+            jam(
+                "jam-remote",
+                3,
+                Mesh::new(80, 20),
+                NodeConfig::remote(),
+                10,
+                60,
+            )
+            .await,
+        ),
+        "flaky-links" => Some(flaky_links().await),
+        "host-migration" => Some(host_migration().await),
         _ => None,
     }
 }
@@ -133,7 +161,7 @@ fn hash_of(h: &NodeHandle) -> u64 {
 async fn connect_handoff() -> Report {
     let mut r = Report::new("connect-handoff");
     let clock = SimClock::new();
-    let mesh = Mesh::new(0);
+    let mesh = Mesh::new(0, 0);
     let cfg = NodeConfig::default();
     let host = spawn(&mesh, &clock, 1, "host", cfg.clone(), 0.7, 0).await;
     let b = spawn(&mesh, &clock, 2, "b", cfg.clone(), 0.2, 0).await;
@@ -230,7 +258,7 @@ async fn connect_handoff() -> Report {
 async fn handoff_unavailable() -> Report {
     let mut r = Report::new("handoff-unavailable");
     let clock = SimClock::new();
-    let mesh = Mesh::new(0);
+    let mesh = Mesh::new(0, 0);
     let cfg = NodeConfig::default();
     let host = spawn(&mesh, &clock, 1, "host", cfg.clone(), 0.5, 0).await;
     let b = spawn(&mesh, &clock, 2, "b", cfg.clone(), 0.5, 0).await;
@@ -310,7 +338,7 @@ async fn handoff_unavailable() -> Report {
 async fn volume_cap() -> Report {
     let mut r = Report::new("volume-cap");
     let clock = SimClock::new();
-    let mesh = Mesh::new(0);
+    let mesh = Mesh::new(0, 0);
     let cfg = NodeConfig::default();
     let host = spawn(&mesh, &clock, 1, "host", cfg.clone(), 0.9, 0).await;
     let b = spawn(&mesh, &clock, 2, "b", cfg.clone(), 0.9, 0).await;
@@ -375,7 +403,7 @@ async fn volume_cap() -> Report {
 async fn partition_rejoin() -> Report {
     let mut r = Report::new("partition-rejoin");
     let clock = SimClock::new();
-    let mesh = Mesh::new(0);
+    let mesh = Mesh::new(0, 0);
     let cfg = NodeConfig::default();
     let host = spawn(&mesh, &clock, 1, "host", cfg.clone(), 0.5, 0).await;
     let b = spawn(&mesh, &clock, 2, "b", cfg.clone(), 0.5, 0).await;
@@ -428,7 +456,7 @@ async fn partition_rejoin() -> Report {
 async fn host_leave() -> Report {
     let mut r = Report::new("host-leave");
     let clock = SimClock::new();
-    let mesh = Mesh::new(0);
+    let mesh = Mesh::new(0, 0);
     let cfg = NodeConfig::default();
     let host = spawn(&mesh, &clock, 1, "host", cfg.clone(), 0.5, 0).await;
     let b = spawn(&mesh, &clock, 2, "b", cfg.clone(), 0.5, 0).await;
@@ -494,7 +522,7 @@ async fn host_leave() -> Report {
 async fn queue_conflict() -> Report {
     let mut r = Report::new("queue-conflict");
     let clock = SimClock::new();
-    let mesh = Mesh::new(0);
+    let mesh = Mesh::new(0, 0);
     let cfg = NodeConfig::default();
     let host = spawn(&mesh, &clock, 1, "host", cfg.clone(), 0.5, 0).await;
     let b = spawn(&mesh, &clock, 2, "b", cfg.clone(), 0.5, 0).await;
@@ -551,5 +579,294 @@ async fn queue_conflict() -> Report {
         "both tracks present",
         vids.contains(&"from-b".to_string()) && vids.contains(&"from-c".to_string()),
     );
+    r
+}
+
+fn percentile(sorted: &[u64], p: u8) -> u64 {
+    if sorted.is_empty() {
+        return u64::MAX;
+    }
+    let idx = ((sorted.len() as f64 - 1.0) * (f64::from(p) / 100.0)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+/// Jam drift scenarios (P3): `count` Playing devices share one timeline.
+/// Samples drift against the authority's player and asserts the p95 budget
+/// (decision 7: 20 ms LAN, 60 ms remote) plus bounded seeks.
+async fn jam(
+    name: &'static str,
+    count: u8,
+    mesh: Mesh,
+    cfg: NodeConfig,
+    sample_secs: u64,
+    p95_max_ms: u64,
+) -> Report {
+    let mut r = Report::new(name);
+    let clock = SimClock::new();
+    let mut devs: Vec<Device> = Vec::new();
+    for i in 1..=count {
+        devs.push(spawn(&mesh, &clock, i, &format!("node{i}"), cfg.clone(), 0.5, 0).await);
+    }
+    for i in 2..=count {
+        devs[0]
+            .handle
+            .send_local(Op::AddMember {
+                id: did(i),
+                name: format!("n{i}"),
+                permission: Permission::FullControl,
+            })
+            .await;
+        devs[(i - 1) as usize].handle.join(did(1)).await;
+    }
+    for i in 2..=count {
+        devs[0]
+            .handle
+            .send_local(Op::SetRole {
+                device: did(i),
+                role: sonocast::model::Role::Playing,
+            })
+            .await;
+    }
+    let joined = wait_until(Duration::from_secs(5), || {
+        devs.iter()
+            .all(|d| d.handle.state().members.len() == count as usize)
+    })
+    .await;
+    r.check("all members joined", joined);
+
+    let mut t1 = item("jam-track", did(1));
+    t1.track.duration_ms = 600_000;
+    devs[0]
+        .handle
+        .send_local(Op::Enqueue {
+            item: t1.clone(),
+            at: EnqueueAt::End,
+        })
+        .await;
+    devs[0].handle.send_local(Op::Play).await;
+
+    let all_playing = wait_until(Duration::from_secs(5), || {
+        devs.iter()
+            .all(|d| d.player.snapshot().state == PlayerState::Playing)
+    })
+    .await;
+    r.check("every device renders", all_playing);
+
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    let seeks_before: Vec<u64> = devs.iter().map(|d| d.player.seek_count()).collect();
+    let reference = devs[0].player.clone();
+    let mut samples: Vec<Vec<u64>> = vec![Vec::new(); (count - 1) as usize];
+    let end = Instant::now() + Duration::from_secs(sample_secs);
+    while Instant::now() < end {
+        let rp = reference.snapshot().position_ms;
+        for (i, d) in devs.iter().enumerate().skip(1) {
+            samples[i - 1].push(d.player.snapshot().position_ms.abs_diff(rp));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for (i, s) in samples.iter_mut().enumerate() {
+        s.sort_unstable();
+        let p95 = percentile(s, 95);
+        let p50 = percentile(s, 50);
+        r.check(
+            format!(
+                "follower {} p95 drift = {p95} ms, p50 = {p50} ms (<= {p95_max_ms})",
+                i + 2
+            ),
+            p95 <= p95_max_ms,
+        );
+        let seeks = devs[i + 1].player.seek_count() - seeks_before[i + 1];
+        r.check(
+            format!("follower {} steady-state seeks <= 1", i + 2),
+            seeks <= 1,
+        );
+    }
+    let converged = wait_until(Duration::from_secs(5), || {
+        let h = devs[0].handle.state().hash();
+        devs.iter().all(|d| d.handle.state().hash() == h)
+    })
+    .await;
+    r.check("replicas converge to one hash", converged);
+    r
+}
+
+/// Partition for 2 s mid-play: the follower extrapolates from the last
+/// anchor, then resyncs on heal (decision 7 anchor semantics).
+async fn flaky_links() -> Report {
+    let mut r = Report::new("flaky-links");
+    let clock = SimClock::new();
+    let mesh = Mesh::new(0, 3);
+    let cfg = NodeConfig::default();
+    let host = spawn(&mesh, &clock, 1, "host", cfg.clone(), 0.5, 0).await;
+    let b = spawn(&mesh, &clock, 2, "b", cfg.clone(), 0.5, 0).await;
+    let c = spawn(&mesh, &clock, 3, "c", cfg, 0.5, 0).await;
+
+    host.handle
+        .send_local(Op::AddMember {
+            id: did(2),
+            name: "b".into(),
+            permission: Permission::FullControl,
+        })
+        .await;
+    b.handle.join(did(1)).await;
+    c.handle.join(did(1)).await;
+    host.handle
+        .send_local(Op::AddMember {
+            id: did(3),
+            name: "c".into(),
+            permission: Permission::FullControl,
+        })
+        .await;
+    host.handle
+        .send_local(Op::SetRole {
+            device: did(2),
+            role: sonocast::model::Role::Playing,
+        })
+        .await;
+
+    let t1 = item("flaky", did(1));
+    host.handle
+        .send_local(Op::Enqueue {
+            item: t1.clone(),
+            at: EnqueueAt::End,
+        })
+        .await;
+    host.handle.send_local(Op::Play).await;
+    let started = wait_until(Duration::from_secs(5), || {
+        host.player.snapshot().state == PlayerState::Playing
+            && b.player.snapshot().state == PlayerState::Playing
+    })
+    .await;
+    r.check("playback running", started);
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+
+    mesh.sever(did(1), did(2));
+    let cut_pos = b.player.snapshot().position_ms;
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    let kept_playing = b.player.snapshot().state == PlayerState::Playing
+        && b.player.snapshot().position_ms >= cut_pos + 1_500;
+    r.check("b extrapolates through the partition", kept_playing);
+    mesh.heal(did(1), did(2));
+
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    let seeks_before = b.player.seek_count();
+    let mut samples: Vec<u64> = Vec::new();
+    let end = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < end {
+        samples.push(
+            b.player
+                .snapshot()
+                .position_ms
+                .abs_diff(host.player.snapshot().position_ms),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    samples.sort_unstable();
+    let p95 = percentile(&samples, 95);
+    r.check("b recovers to p95 drift <= 30 ms", p95 <= 30);
+    let seeks = b.player.seek_count() - seeks_before;
+    r.check("recovery used at most 2 seeks", seeks <= 2);
+    let converged = wait_until(Duration::from_secs(5), || {
+        hash_of(&host.handle) == hash_of(&b.handle) && hash_of(&b.handle) == hash_of(&c.handle)
+    })
+    .await;
+    r.check("replicas converge", converged);
+    r
+}
+
+/// Authority migrates mid-play in a Jam: the new authority anchors from its
+/// own player and everyone else follows within budget.
+async fn host_migration() -> Report {
+    let mut r = Report::new("host-migration");
+    let clock = SimClock::new();
+    let mesh = Mesh::new(0, 3);
+    let cfg = NodeConfig::default();
+    let mut devs: Vec<Device> = Vec::new();
+    for i in 1..=4 {
+        devs.push(spawn(&mesh, &clock, i, &format!("node{i}"), cfg.clone(), 0.5, 0).await);
+    }
+    for i in 2..=4 {
+        devs[0]
+            .handle
+            .send_local(Op::AddMember {
+                id: did(i),
+                name: format!("n{i}"),
+                permission: Permission::FullControl,
+            })
+            .await;
+        devs[(i - 1) as usize].handle.join(did(1)).await;
+        devs[0]
+            .handle
+            .send_local(Op::SetRole {
+                device: did(i),
+                role: sonocast::model::Role::Playing,
+            })
+            .await;
+    }
+    let mut t1 = item("migrate", did(1));
+    t1.track.duration_ms = 600_000;
+    devs[0]
+        .handle
+        .send_local(Op::Enqueue {
+            item: t1.clone(),
+            at: EnqueueAt::End,
+        })
+        .await;
+    devs[0].handle.send_local(Op::Play).await;
+    let all_playing = wait_until(Duration::from_secs(5), || {
+        devs.iter()
+            .all(|d| d.player.snapshot().state == PlayerState::Playing)
+    })
+    .await;
+    r.check("every device renders", all_playing);
+    tokio::time::sleep(Duration::from_millis(4_000)).await;
+
+    devs[0]
+        .handle
+        .send_local(Op::SetAuthority { device: did(2) })
+        .await;
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+
+    let seeks_before: Vec<u64> = devs.iter().map(|d| d.player.seek_count()).collect();
+    let reference = devs[1].player.clone();
+    let mut samples: Vec<Vec<u64>> = vec![Vec::new(); 3];
+    let end = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < end {
+        let rp = reference.snapshot().position_ms;
+        for (i, d) in devs.iter().enumerate() {
+            if i == 1 {
+                continue;
+            }
+            samples[if i == 0 { 0 } else { i - 1 }]
+                .push(d.player.snapshot().position_ms.abs_diff(rp));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for (i, s) in samples.iter_mut().enumerate() {
+        s.sort_unstable();
+        let p95 = percentile(s, 95);
+        let p50 = percentile(s, 50);
+        let follower_idx = if i == 0 { 0 } else { i + 1 };
+        let _ = follower_idx;
+        r.check(
+            format!("follower {i} p95 drift = {p95} ms, p50 = {p50} ms (<= 30)"),
+            p95 <= 30,
+        );
+        let seeks = devs[if i == 0 { 0 } else { i + 1 }].player.seek_count()
+            - seeks_before[if i == 0 { 0 } else { i + 1 }];
+        r.check(format!("follower {i} seeks <= 2"), seeks <= 2);
+    }
+    let migrated = wait_until(Duration::from_secs(5), || {
+        devs.iter().all(|d| d.handle.state().authority == did(2))
+    })
+    .await;
+    r.check("authority is node 2 everywhere", migrated);
+    let converged = wait_until(Duration::from_secs(5), || {
+        let h = devs[0].handle.state().hash();
+        devs.iter().all(|d| d.handle.state().hash() == h)
+    })
+    .await;
+    r.check("replicas converge to one hash", converged);
     r
 }

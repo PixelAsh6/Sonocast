@@ -17,6 +17,7 @@ pub mod pair;
 pub mod port;
 pub mod runtime;
 pub mod session;
+pub mod sync;
 
 pub use model::{
     Anchor, DeviceId, EnqueueAt, Msg, Op, OpEnvelope, Permission, QueueItem, Repeat, Role, Track,

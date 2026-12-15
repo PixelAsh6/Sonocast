@@ -5,6 +5,7 @@
 //! [`Inbound::Msg`] in and drains [`Outbound`] out. The host app drives the
 //! node through [`NodeHandle::send_local`] and watches state.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,7 @@ use uuid::Uuid;
 use crate::model::{Anchor, DeviceId, Msg, Op, OpEnvelope, Role};
 use crate::port::{BackgroundHint, PlatformHooks, PlayerPort, PlayerState, VolumeOutcome};
 use crate::session::{ApplyError, SessionState, handoff_volume};
+use crate::sync::{Action, ClockSync, DriftController, DriftPolicy};
 
 /// Node tunables (decisions 7 and 9).
 #[derive(Clone, Debug)]
@@ -24,8 +26,14 @@ pub struct NodeConfig {
     pub volume_cap: f32,
     /// Position deltas beyond this trigger a seek instead of drifting on.
     pub jump_resync_ms: u64,
-    /// Anchor cadence while playback runs.
-    pub anchor_period_ms: u64,
+    /// Fast control tick (drift corrections, probe scheduling).
+    pub tick_ms: u64,
+    /// Anchors go out every N fast ticks (1 s at the default 200 ms).
+    pub anchor_every_ticks: u32,
+    /// Clock-offset probe cadence toward the authority.
+    pub clock_probe_ms: u64,
+    /// Drift policy (decision 7): deadband, seek threshold, nudge caps.
+    pub sync: DriftPolicy,
 }
 
 impl Default for NodeConfig {
@@ -33,8 +41,23 @@ impl Default for NodeConfig {
         NodeConfig {
             volume_cap: 0.5,
             jump_resync_ms: 2_000,
-            anchor_period_ms: 1_000,
+            tick_ms: 200,
+            anchor_every_ticks: 5,
+            clock_probe_ms: 15_000,
+            sync: DriftPolicy::default(),
         }
+    }
+}
+
+impl NodeConfig {
+    /// Loose profile for relay-linked rooms (default K): wider deadband and
+    /// seek threshold, targets 60 ms steady.
+    pub fn remote() -> Self {
+        let mut cfg = Self::default();
+        cfg.sync.deadband_ms = 25;
+        cfg.sync.nudge_floor_ms = 40;
+        cfg.sync.seek_ms = 500;
+        cfg
     }
 }
 
@@ -75,6 +98,7 @@ pub struct NodeHandle {
     events_rx: mpsc::Receiver<NodeEvent>,
     state_rx: watch::Receiver<Arc<SessionState>>,
     me: DeviceId,
+    clock_report: Arc<std::sync::Mutex<BTreeMap<DeviceId, i64>>>,
 }
 
 impl NodeHandle {
@@ -109,6 +133,12 @@ impl NodeHandle {
 
     pub fn subscribe(&self) -> watch::Receiver<Arc<SessionState>> {
         self.state_rx.clone()
+    }
+
+    /// Latest clock-offset estimate toward a peer (peer - me, ms), for
+    /// diagnostics and UI.
+    pub fn clock_offset_ms(&self, peer: DeviceId) -> Option<i64> {
+        self.clock_report.lock().ok()?.get(&peer).copied()
     }
 
     pub async fn next_outbound(&mut self) -> Option<Outbound> {
@@ -154,6 +184,15 @@ struct Node {
     prev_role: Option<Role>,
     remembered_volume: f32,
     start: Instant,
+    /// Per-peer clock offset estimators (peer mono - my mono, ms).
+    clocks: BTreeMap<DeviceId, ClockSync>,
+    /// Follower drift correction state.
+    drift: DriftController,
+    last_probe_ms: u64,
+    probes_sent: u32,
+    tick_count: u64,
+    /// Diagnostics mirror of the latest per-peer offset estimates (ms).
+    clock_report: Arc<std::sync::Mutex<BTreeMap<DeviceId, i64>>>,
 }
 
 /// Spawn a node task. The device starts as a solo session (its own
@@ -171,6 +210,9 @@ pub fn spawn_node(
     let (outbound_tx, outbound_rx) = mpsc::channel(64);
     let (events_tx, events_rx) = mpsc::channel(16);
     let remembered_volume = port.volume();
+    let drift = DriftController::new(cfg.sync);
+    let clock_report: Arc<std::sync::Mutex<BTreeMap<DeviceId, i64>>> =
+        Arc::new(std::sync::Mutex::new(BTreeMap::new()));
     let node = Node {
         me,
         cfg,
@@ -189,6 +231,12 @@ pub fn spawn_node(
         prev_role: None,
         remembered_volume,
         start: Instant::now(),
+        clocks: BTreeMap::new(),
+        drift,
+        last_probe_ms: 0,
+        probes_sent: 0,
+        tick_count: 0,
+        clock_report: clock_report.clone(),
     };
     tokio::spawn(node.run());
     NodeHandle {
@@ -197,12 +245,13 @@ pub fn spawn_node(
         events_rx,
         state_rx,
         me,
+        clock_report,
     }
 }
 
 impl Node {
     async fn run(mut self) {
-        let mut tick = interval(Duration::from_millis(self.cfg.anchor_period_ms));
+        let mut tick = interval(Duration::from_millis(self.cfg.tick_ms));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
@@ -300,9 +349,22 @@ impl Node {
                 let mut next = self.state.clone();
                 match next.apply(&env) {
                     Ok(true) => {
+                        let authority_changed = matches!(env.op, Op::SetAuthority { .. });
                         self.state = next;
                         self.publish();
                         self.reconcile(Some(&env)).await;
+                        if authority_changed {
+                            if self.state.authority == self.me {
+                                // We now define the timeline: drop any nudge
+                                // state inherited from follower days.
+                                self.drift = DriftController::new(self.cfg.sync);
+                                let _ = self.port.set_rate(1.0);
+                            }
+                            // Re-learn the clock offset against the new
+                            // authority quickly.
+                            self.last_probe_ms = 0;
+                            self.probes_sent = 0;
+                        }
                     }
                     Ok(false) => {}
                     Err(_) => {
@@ -366,7 +428,17 @@ impl Node {
                     })
                     .await;
             }
-            Msg::ClockPong { .. } => {} // consumed by the P3 clock estimator
+            Msg::ClockPong { t0, t1 } => {
+                // Peer stamped t1 once (recv == reply in the same handler).
+                let now = self.now_mono();
+                let cs = self.clocks.entry(from).or_default();
+                cs.observe(t0, t1, t1, now);
+                if let Some(offset) = cs.offset()
+                    && let Ok(mut report) = self.clock_report.lock()
+                {
+                    report.insert(from, offset);
+                }
+            }
             Msg::PosReport {
                 item_id,
                 pos_ms,
@@ -493,11 +565,18 @@ impl Node {
         let _ = self.state_tx.send(Arc::new(self.state.clone()));
     }
 
-    /// Where the shared timeline says we should be right now.
+    /// Where the shared timeline says we should be right now, mapped through
+    /// the per-link clock offset.
     fn target_pos(&self, t: &Anchor) -> u64 {
         let now = self.now_mono();
-        if t.playing && now > t.mono_ms {
-            t.pos_ms + (((now - t.mono_ms) as f64) * t.rate as f64) as u64
+        let offset = self
+            .clocks
+            .get(&self.state.authority)
+            .and_then(|c| c.offset())
+            .unwrap_or(0);
+        let peer_now = (now as i64 + offset).max(0) as u64;
+        if t.playing && peer_now > t.mono_ms {
+            t.pos_ms + (((peer_now - t.mono_ms) as f64) * t.rate as f64) as u64
         } else {
             t.pos_ms
         }
@@ -585,7 +664,12 @@ impl Node {
                 }
 
                 if self.loaded_item != Some(item.id) {
-                    match self.port.load(&item, t.pos_ms) {
+                    // Start at where the timeline says we should be NOW, not
+                    // at the (possibly stale) anchor position: alignment at
+                    // start is a seek, drift nudging is for afterwards
+                    // (decision 7).
+                    let start = self.target_pos(&t);
+                    match self.port.load(&item, start) {
                         Ok(()) => self.loaded_item = Some(item.id),
                         Err(e) => {
                             tracing::warn!(item = %item.track.video_id, error = %e, "load failed");
@@ -605,9 +689,10 @@ impl Node {
                     return;
                 }
 
-                // Handoff volume (decision 9): remembered level, capped, only
-                // on the transition into Playing.
+                // Handoff volume (decision 9) plus a fresh sync start: the
+                // target of a handoff begins its own alignment.
                 if became_playing {
+                    self.drift = DriftController::new(self.cfg.sync);
                     let v = handoff_volume(self.remembered_volume, self.cfg.volume_cap);
                     self.apply_volume(v).await;
                 }
@@ -629,9 +714,16 @@ impl Node {
         if !self.joined {
             return;
         }
+        self.tick_count += 1;
+        let now = self.now_mono();
+
         if self.me == self.state.authority {
-            // The authority anchors from its own player when it renders.
-            if let Some(t) = self.state.timeline
+            // The authority anchors from its own player when it renders, at
+            // the anchor cadence (default 1 s).
+            if self
+                .tick_count
+                .is_multiple_of(u64::from(self.cfg.anchor_every_ticks.max(1)))
+                && let Some(t) = self.state.timeline
                 && t.playing
                 && !self.state.ended
                 && self.loaded_item == Some(t.item_id)
@@ -646,7 +738,7 @@ impl Node {
                             anchor: Anchor {
                                 item_id: t.item_id,
                                 pos_ms: snap.position_ms,
-                                mono_ms: self.now_mono(),
+                                mono_ms: now,
                                 playing: t.playing,
                                 rate: self.port.rate(),
                             },
@@ -656,10 +748,31 @@ impl Node {
                     return;
                 }
             }
-        } else if self.state.playing_devices().first() == Some(&self.me) {
+        } else {
+            // Clock probes toward the authority: a fast burst when we join
+            // or the authority changes, then the configured cadence.
+            let interval = if self.probes_sent < 3 {
+                150
+            } else {
+                self.cfg.clock_probe_ms
+            };
+            if self.last_probe_ms == 0 || now.saturating_sub(self.last_probe_ms) >= interval {
+                self.last_probe_ms = now;
+                self.probes_sent += 1;
+                tracing::debug!(to = %self.state.authority, t0 = now, "clock ping");
+                let _ = self
+                    .outbound_tx
+                    .send(Outbound {
+                        to: self.state.authority,
+                        msg: Msg::ClockPing { t0: now },
+                    })
+                    .await;
+            }
+
             // First Playing follower reports position so a Controller
             // authority can anchor.
-            if let Some(t) = self.state.timeline
+            if self.state.playing_devices().first() == Some(&self.me)
+                && let Some(t) = self.state.timeline
                 && t.playing
                 && Some(t.item_id) == self.loaded_item
             {
@@ -677,9 +790,48 @@ impl Node {
                     })
                     .await;
             }
+
+            // Drift correction (decision 7): nudging inside the seek
+            // threshold, hard seek beyond.
+            if let Some(t) = self.state.timeline
+                && t.playing
+                && Some(t.item_id) == self.loaded_item
+                && self.state.current_item().map(|i| i.id) == Some(t.item_id)
+            {
+                let snap = self.port.snapshot();
+                if matches!(snap.state, PlayerState::Playing) {
+                    let offset = self
+                        .clocks
+                        .get(&self.state.authority)
+                        .and_then(|c| c.offset())
+                        .unwrap_or(0);
+                    let peer_now = (now as i64 + offset).max(0) as u64;
+                    let target = if peer_now > t.mono_ms {
+                        t.pos_ms + (((peer_now - t.mono_ms) as f64) * t.rate as f64) as u64
+                    } else {
+                        t.pos_ms
+                    };
+                    let err = target as i64 - snap.position_ms as i64;
+                    let caps = self.port.capabilities();
+                    match self.drift.step(err, caps.pitch_preserving_rate) {
+                        Action::None => {}
+                        Action::Rate(rate) => {
+                            let _ = self.port.set_rate(rate);
+                        }
+                        Action::SeekTo => {
+                            let _ = self.port.seek(target);
+                        }
+                    }
+                }
+            }
         }
-        // Light conductor pass: catches seeks past the jump threshold and
-        // transport drift.
-        self.reconcile(None).await;
+        // Light conductor pass at 1 Hz: catches seeks past the jump
+        // threshold, role and transport changes.
+        if self
+            .tick_count
+            .is_multiple_of(u64::from(self.cfg.anchor_every_ticks.max(1)))
+        {
+            self.reconcile(None).await;
+        }
     }
 }
