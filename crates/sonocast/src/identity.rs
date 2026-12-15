@@ -73,6 +73,12 @@ impl Identity {
         DeviceId(self.public)
     }
 
+    /// Secret material for handshake builders. Borrow-scoped; the zeroized
+    /// owner stays with the identity.
+    pub fn private_bytes(&self) -> &[u8] {
+        &self.private
+    }
+
     /// Load `identity.json` from `dir`, creating a fresh identity when
     /// absent. The file holds secret material: 0600 on Unix.
     pub fn load_or_create(dir: &Path, name: impl Into<String>) -> Result<Self, IdentityError> {

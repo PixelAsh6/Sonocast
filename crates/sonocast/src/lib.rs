@@ -12,6 +12,7 @@
 //! - `sync` (P3), `link` with `lan` (P4) and `relay` (P6), `sinks` (P5).
 
 pub mod identity;
+pub mod link;
 pub mod model;
 pub mod pair;
 pub mod port;

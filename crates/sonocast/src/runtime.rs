@@ -91,11 +91,12 @@ pub enum NodeEvent {
     Rejected { origin_seq: u64, reason: String },
 }
 
-/// Handle to a running node.
+/// Handle to a running node. Cloneable: every clone drives the same node.
+#[derive(Clone)]
 pub struct NodeHandle {
     inbound: mpsc::Sender<Inbound>,
-    outbound_rx: mpsc::Receiver<Outbound>,
-    events_rx: mpsc::Receiver<NodeEvent>,
+    outbound_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<Outbound>>>,
+    events_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<NodeEvent>>>,
     state_rx: watch::Receiver<Arc<SessionState>>,
     me: DeviceId,
     clock_report: Arc<std::sync::Mutex<BTreeMap<DeviceId, i64>>>,
@@ -142,11 +143,11 @@ impl NodeHandle {
     }
 
     pub async fn next_outbound(&mut self) -> Option<Outbound> {
-        self.outbound_rx.recv().await
+        self.outbound_rx.lock().await.recv().await
     }
 
     pub async fn next_event(&mut self) -> Option<NodeEvent> {
-        self.events_rx.recv().await
+        self.events_rx.lock().await.recv().await
     }
 
     /// A clone of the inbound sender, for transport adapters that feed the
@@ -155,9 +156,9 @@ impl NodeHandle {
         self.inbound.clone()
     }
 
-    /// Take the outbound receiver so a transport task can drain it.
-    pub fn take_outbound(&mut self) -> mpsc::Receiver<Outbound> {
-        std::mem::replace(&mut self.outbound_rx, mpsc::channel(1).1)
+    /// Take over outbound draining (one consumer at a time).
+    pub fn take_outbound(&mut self) -> Arc<tokio::sync::Mutex<mpsc::Receiver<Outbound>>> {
+        self.outbound_rx.clone()
     }
 }
 
@@ -241,8 +242,8 @@ pub fn spawn_node(
     tokio::spawn(node.run());
     NodeHandle {
         inbound: inbound_tx,
-        outbound_rx,
-        events_rx,
+        outbound_rx: Arc::new(tokio::sync::Mutex::new(outbound_rx)),
+        events_rx: Arc::new(tokio::sync::Mutex::new(events_rx)),
         state_rx,
         me,
         clock_report,
@@ -478,6 +479,10 @@ impl Node {
             }
             Msg::Rejected { origin_seq, reason } => {
                 self.emit(NodeEvent::Rejected { origin_seq, reason }).await;
+            }
+            Msg::PairRequest { .. } | Msg::PairResponse { .. } => {
+                // Pairing is handled by the transport layer, never the node.
+                tracing::debug!("pairing message reached session layer; ignoring");
             }
             Msg::Bye { reason } => {
                 tracing::info!(%from, %reason, "peer said bye");

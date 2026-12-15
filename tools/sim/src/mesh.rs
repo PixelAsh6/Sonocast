@@ -35,13 +35,13 @@ impl Mesh {
         self.links.lock().unwrap().insert(id, inbound);
         let links = self.links.clone();
         let partitions = self.partitions.clone();
-        let mut rx = handle.take_outbound();
+        let node_out = handle.take_outbound();
         let delay = self.delay_ms;
         let jitter = self.jitter_ms;
         let mut rng =
             0x9E3779B97F4A7C15u64 ^ (u64::from(id.0[0]) << 24) ^ (u64::from(id.0[1]) << 16);
         tokio::spawn(async move {
-            while let Some(Outbound { to, msg }) = rx.recv().await {
+            while let Some(Outbound { to, msg }) = node_out.lock().await.recv().await {
                 let blocked = partitions
                     .lock()
                     .unwrap()

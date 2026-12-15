@@ -267,6 +267,16 @@ pub enum Msg {
         origin_seq: u64,
         reason: String,
     },
+    /// Pairing: first message on a fresh link from an unpaired device.
+    PairRequest {
+        token_b64: String,
+        name: String,
+    },
+    /// Pairing: the inviter's verdict.
+    PairResponse {
+        ok: bool,
+        reason: Option<String>,
+    },
     Bye {
         reason: String,
     },

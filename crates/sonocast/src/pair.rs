@@ -14,6 +14,22 @@ use thiserror::Error;
 use crate::identity::invite_code;
 use crate::model::DeviceId;
 
+/// Wire form of an invite token (base64url, unpadded).
+pub fn encode_token(token: &[u8]) -> String {
+    B64.encode(token)
+}
+
+/// Decode a wire-form token; `None` on bad base64 or wrong length.
+pub fn decode_token(token_b64: &str) -> Option<[u8; 20]> {
+    let raw = B64.decode(token_b64).ok()?;
+    if raw.len() != 20 {
+        return None;
+    }
+    let mut t = [0u8; 20];
+    t.copy_from_slice(&raw);
+    Some(t)
+}
+
 pub const SCHEME: &str = "sonocast";
 pub const INVITE_KIND: &str = "invite/v1";
 

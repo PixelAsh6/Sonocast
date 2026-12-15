@@ -20,3 +20,13 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 zeroize = { workspace = true }
+
+mdns-sd = { version = "0.22", optional = true }
+netdev = { version = "0.48", optional = true }
+
+[dev-dependencies]
+clap = { workspace = true }
+
+[features]
+default = ["lan"]
+lan = ["dep:mdns-sd", "dep:netdev"]
